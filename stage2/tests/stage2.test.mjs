@@ -430,7 +430,8 @@ test("the Stage 1 acknowledgement and unrelated emails to the same person never 
   const s = await dailyCheck({ ...x.deps, now: evening("2026-11-19T18:00:00Z") });
   assert.equal(s.answered + s.answeredDeleteDraft, 0);
   assert.equal(s.reminders, 1);
-  assert.match(x.notices.at(-1).message, /without the reference in the subject/);
+  assert.deepEqual(s.stages, { overdue: 1 }); // REBUILD: staged reminders (deadline was Wed 18 Nov)
+  assert.match(x.notices.at(-1).message, /with the reference in the subject/);
 });
 
 test("a reply with the reference sent to SOMEONE ELSE doesn't count either", async () => {
@@ -451,13 +452,17 @@ test("daily check: sent draft → answered; separate reply with ref → 'Answere
   g.youReplySeparately("tom.okafor@example.org", "2026-11-16T13:00:00.000Z", `Re: Your enquiry to Lucindha Lawson (ref ${refOf(ids[1])})`);
   g.youSendDraft(ids[0], "2026-11-16T12:00:00.000Z"); // its id changes once sent, as in Outlook
   g.youDeleteDraft(ids[2]); // deleted, but you haven't replied yet
+  // REBUILD: staged reminders. Wed 18 Nov is the deadline day, so the two unanswered get "due today".
   let s = await dailyCheck({ ...x.deps, now: evening("2026-11-18T18:00:00Z") });
-  assert.deepEqual([s.answered, s.answeredDeleteDraft, s.reminders], [1, 1, 0]);
+  assert.deepEqual([s.answered, s.answeredDeleteDraft, s.reminders], [1, 1, 2]);
+  assert.deepEqual(s.stages, { "due-today": 2 });
   assert.equal(g.drafts.get(ids[1]).category, CATEGORIES.answeredElsewhere);
   s = await dailyCheck({ ...x.deps, now: evening("2026-11-19T18:00:00Z") });
-  assert.equal(s.reminders, 2); // Grace (deleted draft, no reply) and Ben (no reply)
+  assert.deepEqual(s.stages, { overdue: 2 }); // Grace (deleted draft, no reply) and Ben (no reply)
+  s = await dailyCheck({ ...x.deps, now: evening("2026-11-19T18:00:30Z") });
+  assert.equal(s.reminders, 0); // each stage only once
   s = await dailyCheck({ ...x.deps, now: evening("2026-11-20T18:00:00Z") });
-  assert.equal(s.reminders, 0); // never twice
+  assert.deepEqual(s.stages, { "still-overdue": 2 });
 });
 
 test("daily check for notice-only cases: your reply with the reference closes them; otherwise one reminder", async () => {
@@ -681,7 +686,7 @@ test("an enquiry stuck part-way (function killed) is reported by the daily check
   assert.equal(s.recovered, 1);
   assert.match(x.notices[0].message, /stopped part-way/);
   await dailyCheck({ ...x.deps, now: evening("2026-11-17T18:00:00Z") });
-  assert.equal(x.notices.length, 1); // reported once
+  assert.equal(x.notices.filter((n) => /stopped part-way/.test(n.message)).length, 1); // reported once
 });
 
 test("a failed re-label is retried by the daily check", async () => {
@@ -920,23 +925,30 @@ test("community requests that may need a qualification (accredited BSL course, f
 });
 
 // ===================================================== development refinements (Gate B day)
-test("daily check runs at 6pm UK time all year: 18:00 UTC in GMT, 17:00 UTC in BST, never at weekends", () => {
+test("REBUILD: checks run at noon and 6pm on working days and 9am on Saturdays and weekday bank holidays, UK time, all year", async () => {
+  const { slotOf } = await import("../lib/reminders.mjs");
   const src = readFileSync(new URL("../netlify/functions/daily-check.mjs", import.meta.url), "utf8");
-  assert.match(src, /schedule: "0 17,18 \* \* 1-5"/);
-  assert.match(src, /if \(!isSixPmUk\(Date\.now\(\)\)\) return/);
-  assert.equal(isSixPmUk(Date.parse("2026-11-16T18:00:00Z")), true); // Mon, GMT
-  assert.equal(isSixPmUk(Date.parse("2026-11-16T17:00:00Z")), false);
-  assert.equal(isSixPmUk(Date.parse("2027-06-14T17:00:00Z")), true); // Mon, BST
-  assert.equal(isSixPmUk(Date.parse("2027-06-14T18:00:00Z")), false);
-  assert.equal(isSixPmUk(Date.parse("2026-03-30T17:00:00Z")), true); // first weekday after clocks go forward
-  assert.equal(isSixPmUk(Date.parse("2026-10-26T18:00:00Z")), true); // first weekday after clocks go back
-  assert.equal(isSixPmUk(Date.parse("2026-11-21T18:00:00Z")), false); // Saturday
-  // Every weekday of 2026 and 2027: exactly one of the two scheduled runs is 6pm UK.
+  assert.match(src, /schedule: "0 8,9,11,12,17,18 \* \* 1-6"/);
+  assert.match(src, /if \(!slotOf\(Date\.now\(\)\)\) return/);
+  assert.equal(slotOf(Date.parse("2026-11-16T12:00:00Z")), "noon"); // Mon, GMT
+  assert.equal(slotOf(Date.parse("2026-11-16T18:00:00Z")), "evening");
+  assert.equal(slotOf(Date.parse("2026-11-16T17:00:00Z")), null);
+  assert.equal(slotOf(Date.parse("2027-06-14T11:00:00Z")), "noon"); // Mon, BST
+  assert.equal(slotOf(Date.parse("2027-06-14T17:00:00Z")), "evening");
+  assert.equal(slotOf(Date.parse("2027-06-14T18:00:00Z")), null);
+  assert.equal(slotOf(Date.parse("2026-11-21T09:00:00Z")), "weekend"); // Saturday
+  assert.equal(slotOf(Date.parse("2026-11-22T09:00:00Z")), null); // Sunday
+  assert.equal(slotOf(Date.parse("2026-12-25T09:00:00Z")), "weekend"); // Christmas Day (Friday)
+  assert.equal(slotOf(Date.parse("2026-12-28T18:00:00Z")), null); // Boxing Day substitute: no evening check
+  // Every day of 2026 and 2027, over the scheduled UTC hours: working days get exactly one noon and
+  // one evening check, Saturdays and weekday bank holidays exactly one weekend check, Sundays none.
+  const { isWorkingDay } = await import("../lib/workdays.mjs");
   for (let d = Date.parse("2026-01-01T00:00:00Z"); d < Date.parse("2028-01-01T00:00:00Z"); d += 864e5) {
     const wd = new Date(d).getUTCDay();
-    if (wd === 0 || wd === 6) continue;
-    const runs = [17, 18].filter((h) => isSixPmUk(d + h * 3600e3));
-    assert.equal(runs.length, 1, new Date(d).toISOString());
+    if (wd === 0) continue; // the schedule has no Sunday runs
+    const slots = [8, 9, 11, 12, 17, 18].map((h) => slotOf(d + h * 3600e3)).filter(Boolean).sort();
+    const want = isWorkingDay(new Date(d + 12 * 3600e3)) ? ["evening", "noon"] : ["weekend"];
+    assert.deepEqual(slots, want, new Date(d).toISOString());
   }
 });
 
@@ -967,7 +979,7 @@ test("missing folder: the daily check puts ONE clear set-up warning in Drafts pe
   s = await dailyCheck({ ...y, now: evening("2026-11-17T18:00:00Z") });
   assert.equal(s.setupProblem, undefined);
   assert.equal(s.recovered, 1);
-  assert.match(fixed.notices[0].message, /couldn't be delivered/);
+  assert.ok(fixed.notices.some((n) => /couldn't be delivered/.test(n.message)));
 });
 
 test("separate kinds stay separate in every order and combination", async () => {

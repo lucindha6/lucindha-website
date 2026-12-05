@@ -23,6 +23,14 @@ const TITLES = {
   repeat: "Repeat submission – nothing new",
   "follow-up": "Follow-up from the same person – new information",
   reminder: "No reply found after 2 working days",
+  advance: "Reply due tomorrow",
+  "due-today": "Reply due today (by this evening)",
+  overdue: "OVERDUE: the 2-working-day reply time has passed",
+  "still-overdue": "STILL OVERDUE: no reply found yet",
+  summary: "Weekend summary (information only)",
+  "missed-check": "A scheduled check didn't run",
+  resolved: "Marked as resolved by you",
+  reopened: "Reopened by you",
   failed: "Stage 2 problem – please reply from the original enquiry",
   maintenance: "Stage 2 maintenance needed",
 };
@@ -34,6 +42,13 @@ export function noticeText({ ref, status, kind = "", services = [], reasons = []
     sensitive: `Next: read the full enquiry in the Netlify notification and reply personally. Use the subject "${subjectLine(ref)}" so the daily check can see your reply.`,
     manual: `Next: read the full enquiry in the Netlify notification and reply personally. Use the subject "${subjectLine(ref)}" so the daily check can see your reply.`,
     reminder: `If you've already replied without the reference in the subject, you can ignore this. You won't get another reminder for ${ref}.`,
+    advance: `This is an early reminder so you can plan. Reply with the reference in the subject and the next reminders stop. Nothing has been sent to the enquirer.`,
+    "due-today": `Information only: no action is needed during working hours. Reply this evening to keep your commitment. Nothing has been sent to the enquirer.`,
+    overdue: `Please reply as soon as you can, with the reference in the subject. A short apology for the delay is enough. Nothing has been sent to the enquirer.`,
+    "still-overdue": `Still no reply found with this reference. If you've replied another way, you can mark it resolved with an Outlook category. At most 5 of these are sent. Nothing has been sent to the enquirer.`,
+    summary: `Information only: you don't need to act on a weekend or bank holiday. This is to help you plan your next working evening. Unanswered enquiries stay on this list until a reply with their reference is found or you mark them resolved. References only; nothing has been sent to anyone.`,
+    resolved: `Reminders for this enquiry have stopped. To undo this, add the category "Reopen – still needs a reply" to this notice.`,
+    reopened: `Reminders resume from the original deadline. Nothing has been sent to the enquirer.`,
     failed: "Next: reply from the original Netlify notification as usual.",
   }[status];
   const lines = [

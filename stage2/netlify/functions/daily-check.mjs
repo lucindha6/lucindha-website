@@ -1,14 +1,15 @@
-// Weekdays at 6pm UK time all year. Netlify schedules are in UTC, so this is scheduled at both
-// 17:00 and 18:00 UTC and only the run that falls at 6pm in London continues (see isSixPmUk).
+// 12 noon and 6pm UK on working days, 9am on Saturdays and weekday bank holidays. Netlify schedules
+// are in UTC, so it's scheduled at each hour that can be one of those in UK time (summer or
+// winter), and only a run that falls on a check time continues (see slotOf).
 import { getStore } from "@netlify/blobs";
 import { dailyCheck } from "../../lib/daily.mjs";
 import { realGraph } from "../../lib/graph.mjs";
 import { mailboxNotifier } from "../../lib/notify.mjs";
 import { configMissing } from "../../lib/handler.mjs";
-import { isSixPmUk } from "../../lib/workdays.mjs";
+import { slotOf } from "../../lib/reminders.mjs";
 
 export default async () => {
-  if (!isSixPmUk(Date.now())) return new Response("not 6pm in the UK");
+  if (!slotOf(Date.now())) return new Response("not a check time in the UK");
   const env = process.env;
   const mode = String(env.DRAFT_MODE || "off").toLowerCase();
   if (mode !== "test" && mode !== "live") return new Response("disabled");
@@ -28,4 +29,4 @@ export default async () => {
   return new Response("ok");
 };
 
-export const config = { schedule: "0 17,18 * * 1-5" };
+export const config = { schedule: "0 8,9,11,12,17,18 * * 1-6" };

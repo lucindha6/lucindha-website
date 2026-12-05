@@ -150,6 +150,35 @@ export function realGraph(env, fetchFn = fetch) {
       const res = await call(`/messages/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ categories: [category] }) });
       if (!res.ok) throw new Error(`graph-patch-${res.status}`);
     },
+    /**
+     * Manual resolution: items in Drafts and in "Stage 2 notices" changed in the last `days` days,
+     * with subject and categories only (never the body). Up to 500 per folder. Any failure throws,
+     * so the daily check can report that the resolution check didn't run (it never guesses).
+     * VERIFY in Phase A: that applying a category in Outlook updates lastModifiedDateTime.
+     */
+    async categorisedItems(days = 45) {
+      const since = new Date(Date.now() - days * 864e5).toISOString();
+      if (noticeFolderId === null) {
+        const name = encodeURIComponent(`displayName eq '${NOTICE_FOLDER.replace(/'/g, "''")}'`);
+        const f = await call(`/mailFolders?$filter=${name}&$select=id`);
+        if (!f.ok) throw new Error(`graph-folder-${f.status}`);
+        noticeFolderId = (await f.json()).value?.[0]?.id || null;
+        if (!noticeFolderId) throw new Error("stage2-notices-folder-missing");
+      }
+      const out = [];
+      for (const folder of ["drafts", noticeFolderId]) {
+        const filter = encodeURIComponent(`lastModifiedDateTime ge ${since}`);
+        let path = `/mailFolders/${encodeURIComponent(folder)}/messages?$filter=${filter}&$select=id,subject,categories&$top=100`;
+        for (let page = 0; page < 5 && path; page++) {
+          const res = await call(path);
+          if (!res.ok) throw new Error(`graph-categories-${res.status}`);
+          const j = await res.json();
+          for (const m of j.value || []) if ((m.categories || []).length) out.push({ id: m.id, subject: m.subject || "", categories: m.categories });
+          path = j["@odata.nextLink"] || null;
+        }
+      }
+      return out;
+    },
   };
 }
 
@@ -169,8 +198,9 @@ export function mockGraph({ failCreate = false, failNotice = false, noNoticeFold
     async createNotice(notice) {
       if (noNoticeFolder) throw new Error("stage2-notices-folder-missing");
       if (failNotice) throw new Error("graph-notice-503");
-      notices.push({ ...notice, category: "Stage 2 notice", folder: "Stage 2 notices", to: [] });
-      return `notice-${notices.length}`;
+      const id = `notice-${notices.length + 1}`;
+      notices.push({ ...notice, id, category: "Stage 2 notice", extra: [], folder: "Stage 2 notices", to: [] });
+      return id;
     },
     async createDraft(m) {
       if (failCreate) throw new Error("graph-create-503");
@@ -187,9 +217,39 @@ export function mockGraph({ failCreate = false, failNotice = false, noNoticeFold
       if (this.failSent) throw new Error("graph-search-503");
       return sent.filter((s) => s.at >= sinceIso).map((s) => ({ subject: s.subject, at: s.at, recipients: [s.to.toLowerCase()] }));
     },
+    failSetCategory: false,
     async setCategory(id, category) {
+      if (this.failSetCategory) throw new Error("graph-patch-503");
       const m = drafts.get(id);
-      if (m) m.category = category;
+      // As in Outlook, setting the category replaces ALL of the item's categories.
+      if (m) { m.category = category; m.extra = []; }
+    },
+    failCategories: false,
+    categoryReads: 0,
+    async categorisedItems() {
+      this.categoryReads++;
+      if (this.failCategories) throw new Error("graph-categories-503");
+      const out = [];
+      for (const m of drafts.values()) {
+        if (m.deleted) continue;
+        const categories = [m.category, ...(m.extra || [])].filter(Boolean);
+        if (categories.length) out.push({ id: m.id, subject: m.subject, categories });
+      }
+      for (const n of notices) {
+        const categories = [n.category, ...(n.extra || [])].filter(Boolean);
+        out.push({ id: n.id, subject: n.subject, categories });
+      }
+      return out;
+    },
+    // what you would do in Outlook: add or remove a category on a draft or a notice
+    youCategorise(id, ...cats) {
+      const item = drafts.get(id) || notices.find((n) => n.id === id);
+      if (!item) throw new Error(`no item ${id}`);
+      item.extra = [...(item.extra || []), ...cats];
+    },
+    youUncategorise(id, cat) {
+      const item = drafts.get(id) || notices.find((n) => n.id === id);
+      item.extra = (item.extra || []).filter((c) => c !== cat);
     },
     // test helpers: what you would do in Outlook
     youSendDraft(id, atIso) {
