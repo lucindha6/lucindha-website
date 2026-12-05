@@ -144,6 +144,8 @@ export function realGraph(env, fetchFn = fetch) {
         }
         path = j["@odata.nextLink"] || null;
       }
+      // More than 1,000 sent messages: stop rather than risk a false reminder (the check reports an error).
+      if (path) throw new Error("graph-sent-truncated");
       return out;
     },
     async setCategory(id, category) {
@@ -176,6 +178,8 @@ export function realGraph(env, fetchFn = fetch) {
           for (const m of j.value || []) if ((m.categories || []).length) out.push({ id: m.id, subject: m.subject || "", categories: m.categories });
           path = j["@odata.nextLink"] || null;
         }
+        // More than 500 changed items: treat as a failed read rather than miss a category.
+        if (path) throw new Error("graph-categories-truncated");
       }
       return out;
     },

@@ -33,6 +33,7 @@ const TITLES = {
   reopened: "Reopened by you",
   failed: "Stage 2 problem – please reply from the original enquiry",
   maintenance: "Stage 2 maintenance needed",
+  expiring: "Tracking ends soon: please check",
 };
 
 export function noticeText({ ref, status, kind = "", services = [], reasons = [], notes = [], prefsSummary = "", extra = "" }) {

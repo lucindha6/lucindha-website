@@ -30,7 +30,7 @@ export const SAME_PERSON_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const STALE_CLAIM_MS = 2 * 60 * 1000;
 export const MAX_EVENT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const PERSONALISER_TIMEOUT_MS = 4000;
-const RETAIN_DAYS = 30;
+export const RETAIN_DAYS = 30;
 
 export function configMissing(env, { needGraph = true } = {}) {
   const need = ["STAGE2_WEBHOOK_SECRET", "STAGE2_HASH_SECRET", "DRAFTS_MAILBOX"];
@@ -292,9 +292,12 @@ function withTimeout(promise, ms) {
 /** Delete records, references and counters after RETAIN_DAYS; same-person fingerprints after 2 days. */
 export async function tidy(store, now) {
   try {
-    for (const prefix of ["rec/", "ref/", "addr/", "count/", "setup/"]) {
+    // Daily-check markers (run records, "notice already sent" markers) hold references and times
+    // only, and go after the same 30 days. "run/first" and "state/" are kept.
+    for (const prefix of ["rec/", "ref/", "addr/", "count/", "setup/", "run/", "missed/", "summary/", "ambiguous/", "nearmiss/", "older-ref/", "conflict/", "expiring/", "holidays/"]) {
       const { blobs = [] } = (await store.list({ prefix })) || {};
       for (const b of blobs) {
+        if (b.key === "run/first") continue;
         if (prefix === "count/") {
           if (b.key.slice(6, 16) < new Date(now - 2 * 864e5).toISOString().slice(0, 10)) await store.delete(b.key);
           continue;

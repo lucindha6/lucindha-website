@@ -12,6 +12,7 @@ import { signForTests } from "../lib/jws.mjs";
 import { mockGraph, realGraph } from "../lib/graph.mjs";
 import { mailboxNotifier } from "../lib/notify.mjs";
 import { CATEGORIES } from "../lib/compose.mjs";
+import { holidaysOutOfDate } from "../lib/workdays.mjs";
 import { slotOf, deadlineDay, advanceDay, stageFor, sentRecord, previousCheck, outstandingList, weekendSummary, MAX_ESCALATIONS } from "../lib/reminders.mjs";
 import { actionsFrom, refsIn, nearMissOf, RESOLUTION_CATEGORIES, REOPEN } from "../lib/resolve.mjs";
 
@@ -275,7 +276,7 @@ test("M6: in a follow-up chain, the newest reference closes the whole chain; an 
   assert.equal(x.recs().find((r) => r.ref === fu.ref).status, "follow-up");
   const refusal = x.notices.filter((n) => n.message.includes(`Not changed: ${root.ref} has a later enquiry`));
   assert.equal(refusal.length, 1);
-  assert.match(refusal[0].message, new RegExp(`apply the category to the notice for ${fu.ref}`));
+  assert.match(refusal[0].message, new RegExp(`apply the category to a notice or draft for ${fu.ref}`));
   await x.check("2026-11-17T12:00:30Z");
   assert.equal(x.notices.filter((n) => n.message.includes(`Not changed: ${root.ref}`)).length, 1); // not repeated
   x.graph.youCategorise(x.noticeFor(fu.ref, "Follow-up").id, RES_OTHER); // the newest reference
@@ -494,12 +495,21 @@ test("S5: every 'uncertain' case leaves the enquiry open: conflict, older refere
   const root = x.recs()[0];
   x.graph.youCategorise([...x.graph.drafts.keys()][0], RES_NONE); // older reference
   x.graph.youCategorise(x.noticeFor(fu.ref, "Follow-up").id, RES_NONE, RES_OTHER); // conflict
-  await x.check("2026-11-17T12:00:00Z");
+  await x.send(ENQUIRIES[2].data); // a third, separate enquiry: near miss only
+  const grace = x.recs().find((r) => r.ref !== fu.ref && r.ref !== root.ref);
+  x.graph.youCategorise(x.noticeFor(grace.ref).id, "Resolved - no reply needed"); // near miss
+  // An unknown (well-formed) reference with a valid category.
+  x.graph.notices.push({ id: "stray", subject: "[Stage 2] note · ENQ-7KQ3MX", message: "", category: RES_NONE, extra: [] });
+  const s1 = await x.check("2026-11-17T12:00:00Z");
+  assert.deepEqual([s1.refusedOlderRef, s1.ambiguousResolutions, s1.nearMissCategories, s1.resolved], [1, 1, 1, undefined]);
+  assert.ok(s1.ignoredNoRecord >= 1);
   x.graph.failCategories = true;
-  await x.check("2026-11-17T18:00:00Z");
+  const s2 = await x.check("2026-11-17T18:00:00Z");
+  assert.equal(s2.resolutionCheckFailed, true);
+  for (const r of x.recs()) assert.notEqual(r.status, "resolved", r.ref);
   assert.equal(x.recs().find((r) => r.ref === fu.ref).status, "follow-up");
+  assert.equal(x.recs().find((r) => r.ref === grace.ref).status, "draft-ready");
   assert.equal(x.keys("audit/").length, 0);
-  assert.ok(root.ref);
 });
 
 test("S6: the real Microsoft client reads subject and categories only (never the body) from Drafts and the notices folder, and throws on any failure", async () => {
@@ -578,4 +588,229 @@ test("Phase A rehearsal (fresh data): 8 categorised items over 7 open enquiries 
   assert.equal(t.filter((v) => v === "Stage 2 maintenance needed").length, 2);
   assert.equal(t.filter((v) => v === "Weekend summary (information only)").length, 1);
   assert.equal(t.length, 9);
+});
+
+// ===================================================== F: fixes from the independent review (5 Dec 2026)
+const ALL_SLOTS = (fromIso, toIso) => {
+  const out = [];
+  for (let t = Date.parse(fromIso); t <= Date.parse(toIso); t += 3600e3) if (slotOf(t)) out.push(new Date(t).toISOString());
+  return out;
+};
+
+test("F1: a category on a chain notice naming both references applies once, with no contradictory 'Not changed' notice; Reopen on the chain's confirmation works too", async () => {
+  const x = setup();
+  await x.send(ENQUIRIES[0].data);
+  x.tick(3600e3);
+  await x.send({ ...ENQUIRIES[0].data, details: "Also VAT please." });
+  const fu = x.recs().find((r) => r.status === "follow-up");
+  for (const iso of ALL_SLOTS("2026-11-16T12:00:00Z", "2026-11-17T18:00:00Z")) await x.check(iso); // advance reminder names both refs
+  const reminder = x.notices.find((n) => /Reply due tomorrow/.test(n.subject));
+  assert.equal(refsIn(reminder.subject).length, 2);
+  x.graph.youCategorise(reminder.id, RES_OTHER);
+  const s = await x.check("2026-11-18T12:00:00Z");
+  assert.deepEqual([s.resolved, s.refusedOlderRef], [1, undefined]);
+  assert.equal(x.notices.filter((n) => /Not changed/.test(n.message)).length, 0);
+  x.graph.youCategorise(x.notices.find((n) => /Marked as resolved/.test(n.subject)).id, REOPEN);
+  const s2 = await x.check("2026-11-18T18:00:00Z");
+  assert.deepEqual([s2.reopened, s2.refusedOlderRef], [1, undefined]);
+  assert.equal(x.recs().find((r) => r.ref === fu.ref).status, "follow-up");
+  assert.equal(x.notices.filter((n) => /Not changed/.test(n.message)).length, 0);
+});
+
+test("F2: a Reopen applied while the enquiry is open is used up and can't undo a later resolution; resolve and reopen at one check change nothing", async () => {
+  const x = setup();
+  await x.send(ENQUIRIES[0].data);
+  const { ref } = x.recs()[0];
+  x.graph.youCategorise(x.noticeFor(ref).id, REOPEN); // stale: nothing to undo
+  let s = await x.check("2026-11-17T12:00:00Z");
+  assert.equal(s.reopened, undefined);
+  x.graph.youCategorise([...x.graph.drafts.keys()][0], RES_NONE);
+  s = await x.check("2026-11-17T18:00:00Z");
+  assert.deepEqual([s.resolved, s.reopened, s.reminders], [1, undefined, 0]);
+  assert.equal(x.recs()[0].status, "resolved");
+  // Same check, two new items: one resolve, one reopen -> uncertain.
+  const y = setup();
+  await y.send(ENQUIRIES[0].data);
+  const r2 = y.recs()[0].ref;
+  y.graph.youCategorise(y.noticeFor(r2).id, RES_NONE);
+  y.graph.youCategorise([...y.graph.drafts.keys()][0], REOPEN);
+  s = await y.check("2026-11-17T12:00:00Z");
+  assert.deepEqual([s.resolved, s.reopened, s.ambiguousResolutions], [undefined, undefined, 1]);
+  assert.equal(y.recs()[0].status, "draft-ready");
+  await y.check("2026-11-17T18:00:00Z");
+  assert.equal(y.notices.filter((n) => /both a "Resolved" and a "Reopen"/.test(n.message)).length, 1);
+});
+
+test("F3: if relabelling the leftover draft fails at resolution, it is tried again at the next check", async () => {
+  const x = setup();
+  await x.send(ENQUIRIES[0].data);
+  const { ref } = x.recs()[0];
+  const [draft] = [...x.graph.drafts.keys()];
+  x.graph.youCategorise(x.noticeFor(ref).id, RES_OTHER);
+  x.graph.failSetCategory = true;
+  let s = await x.check("2026-11-17T12:00:00Z");
+  assert.equal(s.resolved, 1);
+  assert.equal(x.graph.drafts.get(draft).category, CATEGORIES.template);
+  assert.equal(x.recs()[0].relabelPending, CATEGORIES.answeredElsewhere);
+  x.graph.failSetCategory = false;
+  s = await x.check("2026-11-17T18:00:00Z");
+  assert.equal(x.graph.drafts.get(draft).category, CATEGORIES.answeredElsewhere);
+  assert.equal(x.recs()[0].relabelPending, null);
+});
+
+test("F4: reopening puts the reply draft's label back (template draft; follow-up draft in a chain)", async () => {
+  const x = setup();
+  await x.send(ENQUIRIES[0].data);
+  const { ref } = x.recs()[0];
+  const [draft] = [...x.graph.drafts.keys()];
+  x.graph.youCategorise(x.noticeFor(ref).id, RES_OTHER);
+  await x.check("2026-11-17T12:00:00Z");
+  assert.equal(x.graph.drafts.get(draft).category, CATEGORIES.answeredElsewhere);
+  x.graph.youCategorise(x.noticeFor(ref, "Marked as resolved").id, REOPEN);
+  const s = await x.check("2026-11-17T18:00:00Z");
+  assert.equal(s.draftsRestored, 1);
+  assert.equal(x.graph.drafts.get(draft).category, CATEGORIES.template);
+  assert.match(x.noticeFor(ref, "Reopened").message, /label has been put back/);
+  // In a chain, the draft goes back to "Follow-up received – check first".
+  const y = setup();
+  await y.send(ENQUIRIES[0].data);
+  y.tick(3600e3);
+  await y.send({ ...ENQUIRIES[0].data, details: "Also VAT please." });
+  const fu = y.recs().find((r) => r.status === "follow-up");
+  y.graph.youCategorise(y.noticeFor(fu.ref, "Follow-up").id, RES_NONE);
+  await y.check("2026-11-17T12:00:00Z");
+  const chainDraft = y.recs().find((r) => r.ref === fu.ref).chainDraftId;
+  assert.equal(y.graph.drafts.get(chainDraft).category, CATEGORIES.answeredElsewhere);
+  y.graph.youCategorise(y.noticeFor(fu.ref, "Marked as resolved").id, REOPEN);
+  await y.check("2026-11-17T18:00:00Z");
+  assert.equal(y.graph.drafts.get(chainDraft).category, CATEGORIES.followUp);
+});
+
+test("F5: a 'resolved' or 'reopened' confirmation that can't be saved is sent at the next check, once", async () => {
+  const x = setup();
+  await x.send(ENQUIRIES[0].data);
+  const { ref } = x.recs()[0];
+  x.graph.youCategorise(x.noticeFor(ref).id, RES_NONE);
+  const real = x.deps.notify;
+  x.deps.notify = async () => { throw new Error("down"); };
+  await x.check("2026-11-17T12:00:00Z");
+  assert.equal(x.recs()[0].status, "resolved");
+  assert.ok(x.recs()[0].confirmPending);
+  x.deps.notify = real;
+  await x.check("2026-11-17T18:00:00Z");
+  await x.check("2026-11-18T12:00:00Z");
+  assert.equal(x.notices.filter((n) => /Marked as resolved/.test(n.subject)).length, 1);
+  assert.equal(x.recs()[0].confirmPending, undefined);
+});
+
+test("F6: an on-and-off category fault gives at most one failure notice and one recovery notice a day", async () => {
+  const x = setup();
+  await x.send(ENQUIRIES[0].data);
+  const fails = () => x.notices.filter((n) => /couldn't read your Outlook categories at this check\./.test(n.message)).length;
+  const backs = () => x.notices.filter((n) => /can read your Outlook categories again/.test(n.message)).length;
+  x.graph.failCategories = true; await x.check("2026-11-17T12:00:00Z");
+  x.graph.failCategories = false; await x.check("2026-11-17T18:00:00Z");
+  x.graph.failCategories = true; await x.check("2026-11-17T18:00:30Z"); // fails again the same day
+  x.graph.failCategories = false; await x.check("2026-11-18T12:00:00Z");
+  assert.deepEqual([fails(), backs()], [1, 1]);
+  x.graph.failCategories = true; await x.check("2026-11-18T18:00:00Z"); // a new day: a new notice
+  x.graph.failCategories = false; await x.check("2026-11-19T12:00:00Z");
+  assert.deepEqual([fails(), backs()], [2, 2]);
+});
+
+test("F7: an exact category next to a near miss of a DIFFERENT category is uncertain and changes nothing", async () => {
+  const x = setup();
+  await x.send(ENQUIRIES[0].data);
+  const { ref } = x.recs()[0];
+  x.graph.youCategorise(x.noticeFor(ref).id, RES_NONE, "Reopen - still needs a reply");
+  const s = await x.check("2026-11-17T12:00:00Z");
+  assert.deepEqual([s.resolved, s.ambiguousResolutions, s.nearMissCategories], [undefined, 1, 1]);
+  assert.equal(x.recs()[0].status, "draft-ready");
+  assert.match(x.notices.find((n) => /not clear which you meant/.test(n.message)).message, /leave just the one category you mean/);
+});
+
+test("F8: before an open enquiry reaches the 30-day record limit, you're told once (references only)", async () => {
+  const x = setup();
+  await x.send(ENQUIRIES[0].data);
+  const { ref } = x.recs()[0];
+  await x.check("2026-12-11T12:00:00Z"); // day 25: nothing yet
+  assert.equal(x.notices.filter((n) => /Tracking ends soon/.test(n.subject)).length, 0);
+  await x.check("2026-12-14T12:00:00Z"); // day 28
+  await x.check("2026-12-14T18:00:00Z");
+  const w = x.notices.filter((n) => /Tracking ends soon/.test(n.subject));
+  assert.equal(w.length, 1);
+  assert.match(w[0].message, new RegExp(`${ref} reaches that limit on 2026-12-16`));
+  assert.doesNotMatch(w[0].message, /Priya|example\.org/);
+});
+
+test("F10: bank holidays: Christmas-period deadlines skip every bank holiday, 2028 is covered, and the list warns a month before it runs out", async () => {
+  assert.equal(deadlineDay("2027-12-30T09:00:00Z"), "2028-01-04"); // Fri 31 Dec, then Mon 3 Jan (substitute) skipped -> Tue 4
+  assert.equal(holidaysOutOfDate(Date.parse("2028-11-15T12:00:00Z")), false);
+  assert.equal(holidaysOutOfDate(Date.parse("2028-12-01T12:00:00Z")), true);
+  // A full run over Christmas 2026: no per-enquiry reminders on 25, 26, 27, 28 Dec or 1 Jan.
+  const x = setup({ clock: Date.parse("2026-12-23T10:00:00Z") });
+  await x.send(ENQUIRIES[0].data, { created_at: "2026-12-23T10:00:00.000Z" });
+  assert.equal(x.recs()[0].createdIso, "2026-12-23T10:00:00.000Z");
+  const got = [];
+  for (const iso of ALL_SLOTS("2026-12-23T11:00:00Z", "2027-01-08T19:00:00Z")) {
+    const s = await x.check(iso);
+    for (const st of Object.keys(s.stages)) got.push(`${iso.slice(5, 13)} ${st}`);
+  }
+  assert.deepEqual(got, ["12-24T18 advance", "12-29T12 due-today", "12-30T12 overdue", "12-31T18 still-overdue",
+    "01-04T18 still-overdue", "01-05T18 still-overdue", "01-06T18 still-overdue", "01-07T18 still-overdue"]);
+});
+
+test("F11: the bank-holiday-list notice comes once on a Monday, not at every check", async () => {
+  const x = setup();
+  await x.check("2028-12-04T12:00:00Z");
+  await x.check("2028-12-04T18:00:00Z");
+  assert.equal(x.notices.filter((n) => /bank holiday list/.test(n.message)).length, 1);
+});
+
+test("F12: Graph results beyond the page limit are treated as a failure, never silently cut off", async () => {
+  const fetchFn = async (url) => {
+    const u = String(url);
+    if (u.includes("oauth2")) return { ok: true, json: async () => ({ access_token: "x", expires_in: 3600 }) };
+    if (u.includes("mailFolders?$filter")) return { ok: true, json: async () => ({ value: [{ id: "NF" }] }) };
+    return { ok: true, json: async () => ({ value: [{ id: "a", subject: "s", categories: ["c"], sentDateTime: "2026-11-16T00:00:00Z" }], "@odata.nextLink": "https://graph.microsoft.com/v1.0/users/m/next" }) };
+  };
+  const g = realGraph({ ...ENV }, fetchFn);
+  await assert.rejects(() => g.categorisedItems(45), /graph-categories-truncated/);
+  await assert.rejects(() => g.sentSince("2026-11-01T00:00:00Z"), /graph-sent-truncated/);
+});
+
+test("F14: a follow-up linked while a check is running is kept, and the old record gets no reminder", async () => {
+  const x = setup();
+  await x.send(ENQUIRIES[0].data);
+  const [k] = x.keys("rec/");
+  const realSent = x.graph.sentSince.bind(x.graph);
+  x.graph.sentSince = async (since) => { // a follow-up arrives mid-check
+    const cur = JSON.parse(x.deps.store.m.get(k));
+    x.deps.store.m.set(k, JSON.stringify({ ...cur, followedUpBy: "rec/other" }));
+    return realSent(since);
+  };
+  const s = await x.check("2026-11-17T18:00:00Z");
+  assert.equal(s.reminders, 0);
+  assert.equal(JSON.parse(x.deps.store.m.get(k)).followedUpBy, "rec/other");
+});
+
+test("R12b: maintenance notices (near miss, conflict, older reference) and the daily log hold no personal data", async () => {
+  const x = setup();
+  await x.send(ENQUIRIES[0].data);
+  x.tick(3600e3);
+  await x.send({ ...ENQUIRIES[0].data, details: "Also VAT please." });
+  await x.send(ENQUIRIES[12].data);
+  const fu = x.recs().find((r) => r.status === "follow-up");
+  const kim = x.recs().find((r) => r.status === "sensitive");
+  x.graph.youCategorise([...x.graph.drafts.keys()][0], RES_NONE); // older ref
+  x.graph.youCategorise(x.noticeFor(fu.ref, "Follow-up").id, "Resolved - no reply needed"); // near miss
+  x.graph.youCategorise(x.noticeFor(kim.ref).id, RES_NONE, RES_OTHER); // conflict
+  await x.check("2026-11-17T12:00:00Z");
+  const people = ENQUIRIES.flatMap((e) => [e.data.name, e.data.email, e.data.details, e.data.phone]).filter(Boolean);
+  const maint = x.notices.filter((n) => /maintenance/.test(n.subject));
+  assert.ok(maint.length >= 3);
+  for (const n of maint) for (const p of people) assert.ok(!n.message.includes(p), p);
+  const log = JSON.stringify(x.logs.filter((l) => l.fn === "stage2-daily"));
+  for (const p of people) assert.ok(!log.includes(p), p);
+  assert.doesNotMatch(log, /ENQ-/); // the log holds counts only
 });

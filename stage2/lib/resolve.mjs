@@ -50,9 +50,12 @@ export function nearMissOf(category) {
 }
 
 /**
- * Turns categorised items into actions. items = [{ id, subject, categories: [..] }].
+ * Turns categorised items into actions: ONE action per item, naming every reference on it.
+ * items = [{ id, subject, categories: [..] }].
  * - An item carrying more than one resolution category is ambiguous and is reported, not applied.
- * - A near-miss name is reported (with the exact name it should be), not applied.
+ *   A nearly-right name counts here when it points to a DIFFERENT category from the exact one
+ *   (e.g. "Resolved – no reply needed" with "Reopen - still needs a reply"): that's uncertain.
+ * - A near-miss name is always reported (with the exact name it should be), never applied.
  * Items whose subject carries no valid reference are ignored entirely.
  */
 export function actionsFrom(items) {
@@ -62,15 +65,17 @@ export function actionsFrom(items) {
   for (const it of items || []) {
     const refs = refsIn(it.subject);
     if (!refs.length) continue;
+    const meantByNearMiss = new Set();
     for (const c of it.categories || []) {
       const meant = nearMissOf(c);
-      if (meant) nearMiss.push({ refs, itemId: it.id, category: c, meant });
+      if (meant) { nearMiss.push({ refs, itemId: it.id, category: c, meant }); meantByNearMiss.add(meant); }
     }
     const cats = [...new Set((it.categories || []).filter((c) => RESOLUTION_CATEGORIES.includes(c)))];
     if (!cats.length) continue;
-    if (cats.length > 1) { ambiguous.push({ refs, itemId: it.id }); continue; }
+    const intended = new Set([...cats, ...meantByNearMiss]);
+    if (intended.size > 1) { ambiguous.push({ refs, itemId: it.id, withNearMiss: cats.length === 1 }); continue; }
     const c = cats[0];
-    for (const ref of refs) actions.push({ ref, itemId: it.id, action: c === REOPEN ? "reopen" : "resolve", reason: RESOLVE[c] || null });
+    actions.push({ refs, itemId: it.id, action: c === REOPEN ? "reopen" : "resolve", reason: RESOLVE[c] || null });
   }
   return { actions, ambiguous, nearMiss };
 }
