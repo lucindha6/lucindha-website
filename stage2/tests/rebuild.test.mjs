@@ -913,3 +913,59 @@ test("F15 (audit first): if saving the record fails after the audit entry, nothi
   assert.equal(x.keys("audit/").length, 2);
   assert.equal(x.notices.filter((n) => /Marked as resolved/.test(n.subject)).length, 1);
 });
+
+test("Phase A on the planned dates (fresh data): deploy Fri 18 Dec; categories at the weekend; first reading Mon 21 Dec noon; reopen Mon evening", async () => {
+  const sentAt = "2026-12-18T20:30:00.000Z"; // after the 19:00–21:00 deployment window opens and the site is checked
+  const x = setup({ clock: Date.parse(sentAt) });
+  const send = (d, mins) => x.send(d, { created_at: new Date(Date.parse(sentAt) + mins * 60e3).toISOString() });
+  await send(ENQUIRIES[0].data, 0); // Priya (accounting)
+  await send(ENQUIRIES[2].data, 1); // Grace
+  await send(COMMUNITY({ name: "Dan Example", email: ENQUIRIES[3].data.email }), 2); // Dan, community
+  await send(ENQUIRIES[4].data, 3); // a fourth ordinary
+  await send(ENQUIRIES[12].data, 4); // Kim (sensitive)
+  await send(ENQUIRIES[23].data, 5); // manual review
+  x.tick(10 * 60e3);
+  await send({ ...ENQUIRIES[0].data, details: "Also VAT please." }, 15); // Priya follow-up
+  x.tick(10 * 60e3);
+  await send(COMMUNITY(), 25); // Priya, separate kind (talk)
+  const r = x.recs();
+  assert.equal(r.every((e) => deadlineDay(e.createdIso) === "2026-12-22"), true);
+  // Sat 19 Dec 9am: before any categories: summary only.
+  let s = await x.check("2026-12-19T09:00:00Z");
+  assert.deepEqual([s.slot, s.reminders, s.outstanding, s.errors], ["weekend", 1, 7, 0]);
+  assert.deepEqual(s.stages, {});
+  // Categories applied Sat after 9am or on Sunday (no checks on Sundays).
+  const priyaRoot = r.find((e) => e.followedUpBy);
+  const priyaFu = r.find((e) => e.status === "follow-up");
+  const priyaTalk = r.find((e) => e.kind === "community" && !e.followedUpBy && e.toHash === priyaRoot.toHash);
+  const [grace, dan, fourth, kim, manual] = r.filter((e) => ![priyaRoot, priyaFu, priyaTalk].includes(e));
+  const g = x.graph;
+  g.youCategorise(x.noticeFor(grace.ref).id, RES_NO_REF);
+  g.youCategorise(x.noticeFor(dan.ref).id, RES_OTHER);
+  g.youCategorise(x.noticeFor(kim.ref).id, RES_NONE);
+  g.youCategorise(priyaRoot.draftId, RES_NONE); // older reference, on its draft: refused
+  g.youCategorise(x.noticeFor(priyaFu.ref, "Follow-up").id, RES_OTHER);
+  g.youCategorise(x.noticeFor(priyaTalk.ref).id, RES_NONE);
+  g.youCategorise(x.noticeFor(fourth.ref).id, RES_NO_REF);
+  g.youCategorise(x.noticeFor(manual.ref).id, RES_NONE, RES_OTHER); // conflict
+  // Mon 21 Dec 12 noon: the first reading.
+  let n0 = x.notices.length;
+  s = await x.check("2026-12-21T12:00:00Z");
+  assert.deepEqual([s.slot, s.resolved, s.refusedOlderRef, s.ambiguousResolutions, s.draftsRelabelled, s.errors], ["noon", 6, 1, 1, 5, 0]);
+  assert.deepEqual([s.reminders, s.outstanding, s.missedChecks], [0, 1, undefined]);
+  let t = titles(notMissed(x.since(n0)));
+  assert.equal(t.filter((v) => v === "Marked as resolved by you").length, 6);
+  assert.equal(t.filter((v) => v === "Stage 2 maintenance needed").length, 2);
+  assert.equal(t.length, 8);
+  // Mon 21 Dec 6pm: the conflict one is still open: its advance reminder.
+  s = await x.check("2026-12-21T18:00:00Z");
+  assert.deepEqual(s.stages, { advance: 1 });
+  // Monday evening: Reopen on Grace's confirmation. Tue 22 noon: reopened, and both open ones are due today.
+  g.youCategorise(x.noticeFor(grace.ref, "Marked as resolved").id, REOPEN);
+  n0 = x.notices.length;
+  s = await x.check("2026-12-22T12:00:00Z");
+  assert.deepEqual([s.reopened, s.draftsRestored, s.errors], [1, 1, 0]);
+  assert.deepEqual(s.stages, { "due-today": 2 });
+  t = titles(x.since(n0));
+  assert.deepEqual(t.sort(), ["Reopened by you", "Reply due today (by this evening)", "Reply due today (by this evening)"].sort());
+});
