@@ -814,3 +814,102 @@ test("R12b: maintenance notices (near miss, conflict, older reference) and the d
   for (const p of people) assert.ok(!log.includes(p), p);
   assert.doesNotMatch(log, /ENQ-/); // the log holds counts only
 });
+
+// ===================================================== N: fixes from the re-review (5 Dec 2026)
+test("N1: 'Tracking ends soon' is never a per-enquiry notice at a weekend check; the Saturday summary lists it instead", async () => {
+  // Arrived Sat 14 Nov 08:00: the record limit is reached on Mon 14 Dec; the 3-day window starts Fri 11 Dec.
+  const z = setup({ clock: Date.parse("2026-11-14T08:00:00Z") });
+  await z.send(ENQUIRIES[0].data, { created_at: "2026-11-14T08:00:00.000Z" });
+  const { ref } = z.recs()[0];
+  await z.check("2026-12-11T12:00:00Z"); // Friday noon, a working day inside the window: the notice
+  assert.equal(z.notices.filter((n) => /Tracking ends soon/.test(n.subject)).length, 1);
+  const s0 = z.notices.length;
+  await z.check("2026-12-12T09:00:00Z"); // Saturday 9am: no per-enquiry notice
+  const sat = z.since(s0);
+  assert.equal(sat.filter((n) => /Tracking ends soon/.test(n.subject)).length, 0);
+  const summary = sat.find((n) => /Weekend summary/.test(n.subject));
+  assert.match(summary.message, new RegExp(`Tracking ends soon \\(30-day record limit\\), please check: ${ref} \\(2026-12-14\\)`));
+});
+
+test("N2: if Sent Items can't be read, you get one plain-English notice a day saying no reminders were sent", async () => {
+  const x = setup();
+  await x.send(ENQUIRIES[0].data);
+  x.graph.failSent = true;
+  const s = await x.check("2026-11-17T18:00:00Z");
+  assert.equal(s.sentItemsFailed, true);
+  assert.equal(s.reminders, 0);
+  await x.check("2026-11-17T18:00:30Z");
+  const n = x.notices.filter((m) => /couldn't check your Sent Items/.test(m.message));
+  assert.equal(n.length, 1);
+  assert.match(n[0].message, /no reminders were sent this time/);
+  assert.match(n[0].message, /more than 1,000 emails/);
+  await x.check("2026-11-18T12:00:00Z");
+  assert.equal(x.notices.filter((m) => /couldn't check your Sent Items/.test(m.message)).length, 2); // next day
+  x.graph.failSent = false;
+  assert.deepEqual((await x.check("2026-11-18T18:00:00Z")).stages, { "due-today": 1 }); // carries on, latest stage only
+});
+
+test("N3: a failed label restore at reopen can't later undo the 'Answered – delete draft' label of a new resolution", async () => {
+  const x = setup();
+  await x.send(ENQUIRIES[0].data);
+  const { ref } = x.recs()[0];
+  const [draft] = [...x.graph.drafts.keys()];
+  x.graph.youCategorise(x.noticeFor(ref).id, RES_OTHER);
+  await x.check("2026-11-17T12:00:00Z");
+  x.graph.youCategorise(x.noticeFor(ref, "Marked as resolved").id, REOPEN);
+  x.graph.failSetCategory = true;
+  await x.check("2026-11-17T18:00:00Z"); // restore fails: pending
+  assert.equal(x.recs()[0].relabelPending, CATEGORIES.template);
+  x.graph.youCategorise(x.noticeFor(ref, "Reopened").id, RES_NONE);
+  x.graph.failSetCategory = true;
+  await x.check("2026-11-18T12:00:00Z"); // step-1 retry fails again; resolution relabel fails too
+  x.graph.failSetCategory = false;
+  await x.check("2026-11-18T18:00:00Z");
+  await x.check("2026-11-19T12:00:00Z");
+  assert.equal(x.recs()[0].status, "resolved");
+  assert.equal(x.graph.drafts.get(draft).category, CATEGORIES.answeredElsewhere);
+});
+
+test("N4: a category on an answered enquiry whose reference is now an older one in an open chain is refused with a notice, not silently used up", async () => {
+  const x = setup();
+  await x.send(ENQUIRIES[0].data);
+  const a = x.recs()[0];
+  x.graph.youReplySeparately("priya.shah@example.org", "2026-11-16T12:00:00.000Z", `Re: (ref ${a.ref})`);
+  await x.check("2026-11-16T18:00:00Z");
+  assert.match(x.recs()[0].status, /^answered/);
+  x.tick(8 * 3600e3);
+  await x.send({ ...ENQUIRIES[0].data, details: "One more question about VAT." }, { created_at: "2026-11-16T18:05:00.000Z" }); // after the reply
+  const b = x.recs().find((r) => r.status === "follow-up");
+  assert.deepEqual(b.refs.slice().sort(), [a.ref, b.ref].sort());
+  x.graph.youCategorise(x.noticeFor(a.ref).id, RES_NONE);
+  const s = await x.check("2026-11-17T12:00:00Z");
+  assert.deepEqual([s.refusedOlderRef, s.resolved], [1, undefined]);
+  assert.equal(x.recs().find((r) => r.ref === b.ref).status, "follow-up");
+  assert.ok(x.notices.some((n) => n.message.includes(`Not changed: ${a.ref} has a later enquiry from the same person (${b.ref})`)));
+});
+
+test("Tidy: daily-check markers go after 30 days; 'run/first', category state and audit entries are kept", async () => {
+  const store = memoryStore();
+  const old = Date.parse("2026-10-01T00:00:00Z");
+  for (const k of ["run/first", "run/123", "missed/1", "summary/2026-10-03", "ambiguous/x", "nearmiss/x/y", "older-ref/x", "conflict/ENQ-AAAAAA/x", "expiring/ENQ-AAAAAA", "holidays/2026-10-05", "sentfail/2026-10-01", "state/category-check", "audit/2026-10-01/ENQ-AAAAAA/resolve/1"]) await store.setJSON(k, { at: old });
+  await tidy(store, Date.parse("2026-12-05T00:00:00Z"));
+  assert.deepEqual([...store.m.keys()].sort(), ["audit/2026-10-01/ENQ-AAAAAA/resolve/1", "run/first", "state/category-check"]);
+});
+
+test("F15 (audit first): if saving the record fails after the audit entry, nothing is closed and the next check completes it", async () => {
+  const x = setup();
+  await x.send(ENQUIRIES[0].data);
+  const { ref } = x.recs()[0];
+  x.graph.youCategorise(x.noticeFor(ref).id, RES_NONE);
+  const real = x.deps.store.setJSON.bind(x.deps.store);
+  let failOnce = true;
+  x.deps.store.setJSON = async (k, v, o) => { if (failOnce && k.startsWith("rec/") && v.status === "resolved") { failOnce = false; throw new Error("blob down"); } return real(k, v, o); };
+  const s = await x.check("2026-11-17T12:00:00Z");
+  assert.ok(s.errors >= 1);
+  assert.equal(x.recs()[0].status, "draft-ready");
+  assert.equal(x.keys("audit/").length, 1); // the attempt is on record
+  await x.check("2026-11-17T18:00:00Z");
+  assert.equal(x.recs()[0].status, "resolved");
+  assert.equal(x.keys("audit/").length, 2);
+  assert.equal(x.notices.filter((n) => /Marked as resolved/.test(n.subject)).length, 1);
+});

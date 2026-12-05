@@ -184,7 +184,10 @@ export async function handleWebhook(rawBody, signature, deps) {
       await store.setJSON(addrKey, { ...chain, lastKey: key, lastRef: ref, fps: [...(chain.fps || []), fp], before: { ...chain, before: undefined } });
       // Earlier records in the chain are now tracked through this one (one reminder, not several).
       for (const [k2, r2] of [[chain.rootKey, rootRec], [chain.lastKey, lastRec]]) {
-        if (r2 && !["answered", "answered-delete-draft", "closed"].includes(r2.status)) await store.setJSON(`rec/${k2}`, { ...r2, followedUpBy: key });
+        if (!r2 || ["answered", "answered-delete-draft", "closed"].includes(r2.status)) continue;
+        // Re-read just before writing, so a resolution or reminder saved meanwhile by the daily check is kept.
+        const fresh = await store.get(`rec/${k2}`, { type: "json" });
+        if (fresh) await store.setJSON(`rec/${k2}`, { ...fresh, followedUpBy: key });
       }
       return finish({ status: "follow-up", route: s.route, of: chain.lastKey, refs, chainDraftId: draftId, chainSensitive: sensitiveNow, relabelPending, reminded: false },
         noticeText({
@@ -294,7 +297,7 @@ export async function tidy(store, now) {
   try {
     // Daily-check markers (run records, "notice already sent" markers) hold references and times
     // only, and go after the same 30 days. "run/first" and "state/" are kept.
-    for (const prefix of ["rec/", "ref/", "addr/", "count/", "setup/", "run/", "missed/", "summary/", "ambiguous/", "nearmiss/", "older-ref/", "conflict/", "expiring/", "holidays/"]) {
+    for (const prefix of ["rec/", "ref/", "addr/", "count/", "setup/", "run/", "missed/", "summary/", "ambiguous/", "nearmiss/", "older-ref/", "conflict/", "expiring/", "holidays/", "sentfail/"]) {
       const { blobs = [] } = (await store.list({ prefix })) || {};
       for (const b of blobs) {
         if (b.key === "run/first") continue;

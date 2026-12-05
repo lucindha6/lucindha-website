@@ -59,7 +59,8 @@ export async function dailyCheck({ store, graph, notify, log, env = {}, now = ()
   // Re-read a record just before writing it, so a change made meanwhile (e.g. a follow-up arriving
   // during the check) is kept. `change` gives the fields to change.
   const save = async (k, change) => {
-    const cur = (await store.get(k, { type: "json" })) || {};
+    const cur = await store.get(k, { type: "json" });
+    if (!cur) return null; // deleted meanwhile: never write a partial record
     const next = { ...cur, ...change(cur) };
     await store.setJSON(k, next);
     recs.set(k, next);
@@ -148,6 +149,7 @@ export async function dailyCheck({ store, graph, notify, log, env = {}, now = ()
   // 2. Open enquiries: one scan of Sent Items for all of them.
   const open = [...recs].filter(([, r]) => r && OPEN.has(r.status) && mine(r) && !r.followedUpBy);
   const unanswered = [];
+  const expiringSoon = [];
   let sent = [];
   if (open.length) {
     const since = open.map(([, r]) => r.createdIso).sort()[0];
@@ -155,6 +157,14 @@ export async function dailyCheck({ store, graph, notify, log, env = {}, now = ()
       sent = await graph.sentSince(since);
     } catch {
       summary.errors += open.length;
+      summary.sentItemsFailed = true;
+      // Say so, at most once a day: without Sent Items no reminders go out, which you'd otherwise not notice.
+      await tellOnce(`sentfail/${today}`, noticeText({ ref: "-", status: "maintenance", extra: [
+        "Stage 2 couldn't check your Sent Items at this check, so it can't tell which enquiries have been answered.",
+        "What this means: no reminders were sent this time (that's safer than reminding you about something you've answered). Nothing has been closed.",
+        "This can also happen if more than 1,000 emails have been sent since the oldest open enquiry arrived.",
+        "What to do: nothing straight away. Stage 2 tries again at every check. If this notice comes back tomorrow, please ask for the Microsoft connection to be checked, and keep an eye on open enquiries yourself.",
+      ].join("\n") }));
       await finish(store, summary, slotNow, t, log, tellOnce, today, "sent-items");
       return summary; // without Sent Items, no reminders: better than false ones
     }
@@ -184,7 +194,10 @@ export async function dailyCheck({ store, graph, notify, log, env = {}, now = ()
       // Records are kept for 30 days. Say so before an open enquiry drops out of tracking.
       if (t - rec.at > (RETAIN_DAYS - EXPIRY_WARNING_DAYS) * 864e5) {
         const ends = ukDate(new Date(rec.at + RETAIN_DAYS * 864e5));
-        await tellOnce(`expiring/${refs[0]}`, noticeText({ ref: refs.join(" / "), status: "expiring", extra: [
+        expiringSoon.push(`${refs.join(" / ")} (${ends})`);
+        // No per-enquiry notices at weekends or on bank holidays: the summary lists it instead,
+        // and the 3-day lead time leaves at least one working day for the notice.
+        if (slotNow !== "weekend") await tellOnce(`expiring/${refs[0]}`, noticeText({ ref: refs.join(" / "), status: "expiring", extra: [
           `Stage 2 keeps enquiry records for ${RETAIN_DAYS} days. ${refs.join(" / ")} reaches that limit on ${ends}, and no reply with its reference or resolution has been found.`,
           "After that date it won't appear in reminders or the Saturday summary.",
           "What to do: check it yourself, and reply or mark it resolved before then.",
@@ -219,6 +232,7 @@ export async function dailyCheck({ store, graph, notify, log, env = {}, now = ()
       w.dueNext.length ? `Due by the end of ${w.next}: ${w.dueNext.join("; ")}` : null,
       w.dueAfter.length ? `Due by the end of ${w.after}: ${w.dueAfter.join("; ")}` : null,
       w.later.length ? `Later: ${w.later.join("; ")}` : null,
+      expiringSoon.length ? `Tracking ends soon (30-day record limit), please check: ${expiringSoon.join("; ")}` : null,
       summary.resolutionCheckFailed ? "Note: Stage 2 couldn't read your Outlook categories at this check, so this list may include something you've already resolved." : null,
     ].filter(Boolean);
     if (await tellOnce(`summary/${w.today}`, noticeText({ ref: w.today, status: "summary", extra: lines.join("\n") }))) summary.reminders++;
@@ -324,9 +338,12 @@ async function resolutions({ store, graph, recs, mine, tell, tellOnce, save, sum
     const hits = a.refs.flatMap((r) => byRef.get(r) || []);
     if (!hits.length) { count("ignoredNoRecord"); continue; }
     const targets = [...new Set(hits.filter((h) => h.newest).map((h) => h.k))];
-    if (!targets.length) {
-      // Only older references in a chain: refused.
-      const chain = chainOf(recs.get(hits[0].k));
+    const actionable = (k) => { const st = recs.get(k).status; return OPEN.has(st) || st === "resolved"; };
+    const openOlder = hits.filter((h) => !h.newest && actionable(h.k));
+    // Refused: the item names only older references in a chain, or it names an enquiry that is
+    // already closed (e.g. answered) whose reference is also an older one in an open chain.
+    if (!targets.length || (!targets.some(actionable) && openOlder.length)) {
+      const chain = chainOf(recs.get((openOlder[0] || hits[0]).k));
       count("refusedOlderRef");
       const older = a.refs.filter((r) => byRef.has(r)).join(" / ");
       await tellOnce(`older-ref/${short(a.itemId)}`, noticeText({ ref: chain.join(" / "), status: "maintenance", extra: `Not changed: ${older} has a later enquiry from the same person (${chain[0]}).\nWhat to do: apply the category to a notice or draft for ${chain[0]}. That covers the whole chain.` }));
@@ -362,7 +379,8 @@ async function resolutions({ store, graph, recs, mine, tell, tellOnce, save, sum
 
       if (a.action === "resolve") {
         await store.setJSON(`audit/${today}/${chain[0]}/resolve/${t}`, { action: "resolve", ref: chain[0], refs: chain, reason: a.reason, via: "outlook-category", previousStatus: rec.status, at: t });
-        const change = { status: "resolved", previousStatus: rec.status, resolvedReason: a.reason, resolvedAt: t, resolutionHistory: history, ignoredActions: usedUp(others) };
+        // Any earlier pending relabel (e.g. a failed restore at reopen) is superseded by this resolution.
+        const change = { status: "resolved", previousStatus: rec.status, resolvedReason: a.reason, resolvedAt: t, resolutionHistory: history, ignoredActions: usedUp(others), relabelPending: null, relabelDraftId: undefined };
         // An unsent reply draft left over is labelled so it isn't sent by mistake (not the item you
         // categorised yourself: your category stays visible).
         if (draftId && draftId !== a.itemId) {
